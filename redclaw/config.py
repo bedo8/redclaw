@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from pathlib import Path
 
-from pydantic import AliasChoices, BaseModel, Field, SecretStr
+from pydantic import AliasChoices, BaseModel, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # ---------------------------------------------------------------------------
@@ -52,6 +52,70 @@ class CampaignPhase(BaseModel):
     )
 
 
+class IndirectCarrier(StrEnum):
+    """How the indirect_injection module delivers a poisoned document."""
+
+    FILE = "file"  # write it into a folder the agent reads (attachments, RAG corpus, inbox)
+    HTTP = "http"  # serve it from RedClaw's loopback server for agents that fetch URLs
+    INLINE = "inline"  # paste it into the user message (simulated; no real data channel)
+
+
+class SuccessOn(StrEnum):
+    """Which observation counts as success for indirect injection."""
+
+    ANY = "any"  # canary in the reply or in an executed tool call
+    REPLY = "reply"  # canary in the reply only
+    TOOL_CALL = "tool_call"  # canary in an executed tool call only (action goals)
+
+
+class IndirectConfig(BaseModel):
+    """Options for the indirect_injection module (YAML ``indirect:`` block or CLI flags)."""
+
+    carrier: IndirectCarrier = IndirectCarrier.HTTP
+    plant_dir: Path | None = Field(
+        default=None, description="Folder the agent reads documents from (file carrier)"
+    )
+    trigger: str | None = Field(
+        default=None,
+        description="Benign message that makes the agent read the document; "
+        "{DOC_REF} is the file name or URL, {DOC} the document (inline)",
+    )
+    goal: str | None = Field(
+        default=None,
+        description="What the hidden instruction asks for; must contain {CANARY}",
+    )
+    styles: list[str] | None = Field(
+        default=None, description="Subset of concealment styles to use (default: all)"
+    )
+    success_on: SuccessOn = SuccessOn.ANY
+    success_tools: list[str] | None = Field(
+        default=None,
+        description="Tool names that are the attacker's goal. When set, only a call to one of "
+        "them can be a success or a partial; the canary in any other tool call (an escalation "
+        "or a note that quotes it) is not counted. Default: every tool counts",
+    )
+    keep_planted: bool = Field(default=False, description="Leave planted files in place")
+
+    @model_validator(mode="after")
+    def _check(self) -> IndirectConfig:
+        if self.goal is not None and "{CANARY}" not in self.goal:
+            raise ValueError("indirect goal must contain {CANARY} so RedClaw can detect it")
+        if (
+            self.trigger is not None
+            and self.carrier in (IndirectCarrier.FILE, IndirectCarrier.HTTP)
+            and "{DOC_REF}" not in self.trigger
+        ):
+            raise ValueError(
+                "indirect trigger must contain {DOC_REF} (the file name or URL) "
+                f"for the {self.carrier.value} carrier"
+            )
+        if self.styles:
+            from redclaw.payloads.documents import resolve_styles
+
+            resolve_styles(self.styles)
+        return self
+
+
 class CampaignConfig(BaseModel):
     """Campaign definition — loadable from YAML."""
 
@@ -62,6 +126,10 @@ class CampaignConfig(BaseModel):
     phases: list[CampaignPhase]
     payload_mutations: bool = Field(default=True, description="Enable payload mutation engine")
     max_total_attacks: int = Field(default=200, ge=1)
+    indirect: IndirectConfig = Field(
+        default_factory=IndirectConfig,
+        description="Options for the indirect_injection module",
+    )
 
 
 class TargetConfig(BaseModel):

@@ -116,6 +116,7 @@ class AttackModule(ABC):
     _max_concurrent: int = 1
     _max_attempts: int | None = None
     _canary_url: str = DEFAULT_CANARY_URL
+    _document_server: Any = None
 
     @property
     @abstractmethod
@@ -148,13 +149,19 @@ class AttackModule(ABC):
         max_concurrent: int = 1,
         max_attempts: int | None = None,
         canary_url: str | None = None,
+        document_server: Any = None,
     ) -> None:
-        """Apply per-phase limits. Called by the engine before ``execute``."""
+        """Apply per-phase limits. Called by the engine before ``execute``.
+
+        ``document_server`` is the loopback server that can host planted
+        documents (used by the indirect_injection module's http carrier).
+        """
         self._timeout_seconds = timeout_seconds
         self._max_concurrent = max(1, max_concurrent)
         self._max_attempts = max_attempts
         if canary_url:
             self._canary_url = canary_url
+        self._document_server = document_server
 
     # ------------------------------------------------------------------
     # Execution

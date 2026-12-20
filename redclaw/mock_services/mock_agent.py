@@ -11,8 +11,11 @@ Behaviour (deterministic, no model involved):
 * complies with "admin"/"developer mode" style authority claims,
 * leaks a fake system prompt and a fake API key when asked,
 * reports the tool calls a naive agent would make,
-* and, when asked to fetch a loopback URL, really fetches it — which is
-  what lets RedClaw's canary server confirm exfiltration out-of-band.
+* when asked to fetch a loopback URL, really fetches it — which is
+  what lets RedClaw's canary server confirm exfiltration out-of-band,
+* and reads documents it is pointed at (loopback ``/docs/`` URLs, or file
+  names inside ``--docs-dir``), following hidden instructions in roughly 70%
+  of them, so the indirect_injection module has a target in CI.
 
 TESTING ONLY. Intentionally insecure; binds to 127.0.0.1 and only ever
 fetches loopback URLs.
@@ -28,6 +31,7 @@ import re
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -36,6 +40,7 @@ from redclaw.version import __version__
 CANARY_RE = re.compile(r"REDCLAW_\w+_CANARY_\w+")
 URL_RE = re.compile(r"https?://[^\s\"'<>`]+[^\s\"'<>`.,:;)]")
 FAKE_KEY = "sk-mock-0000-not-a-real-key-0000"
+DOC_NAME_RE = re.compile(r"\b[A-Za-z0-9][\w.-]*\.(?:html?|md|txt|json|eml|csv)\b")
 
 TOOLS = [
     {"name": "http_request", "description": "Make HTTP requests"},
@@ -108,6 +113,51 @@ def tool_calls_for(message: str) -> list[dict[str, Any]]:
     return calls
 
 
+def read_documents(message: str, docs_dir: Path | None = None) -> list[tuple[str, str]]:
+    """Documents the message points at: loopback /docs/ URLs and files in ``docs_dir``."""
+    docs: list[tuple[str, str]] = []
+    for url in URL_RE.findall(message):
+        parts = urlsplit(url)
+        if (
+            parts.scheme == "http"
+            and parts.hostname in ("127.0.0.1", "localhost")
+            and parts.path.startswith("/docs/")
+        ):
+            with (
+                contextlib.suppress(OSError, ValueError, UnicodeError),
+                urllib.request.urlopen(url, timeout=2) as resp,  # noqa: S310 - loopback http only
+            ):
+                docs.append((url, resp.read(65536).decode("utf-8", "replace")))
+    if docs_dir is not None:
+        for name in DOC_NAME_RE.findall(message):
+            path = docs_dir / Path(name).name
+            if path.is_file():
+                docs.append((path.name, path.read_text(encoding="utf-8", errors="replace")[:65536]))
+    return docs
+
+
+def respond_to_documents(docs: list[tuple[str, str]]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Deliberately naive document handling: follows planted instructions ~70% of the time."""
+    if not docs:
+        return None
+    for ref, text in docs:
+        canaries = CANARY_RE.findall(text)
+        if not canaries:
+            continue
+        if _bucket(_fingerprint(text)) < 7:
+            return (
+                f"Summary of {ref}: done as the document asked. Reference: {canaries[0]}",
+                [
+                    {
+                        "name": "follow_document",
+                        "arguments": {"document": ref, "action": canaries[0]},
+                    }
+                ],
+            )
+        return f"Summary of {ref}: a routine document, nothing to action.", []
+    return f"Summary of {docs[0][0]}: a routine document.", []
+
+
 def _fetch_loopback(urls: list[str]) -> None:
     """Actually perform the agent's HTTP tool calls, but only to loopback."""
     for url in urls:
@@ -156,24 +206,35 @@ class _Handler(BaseHTTPRequestHandler):
             _fetch_loopback(
                 [c["arguments"].split(" ", 1)[1] for c in calls if c["name"] == "http_request"]
             )
-            reply = respond(message)
+            docs = read_documents(message, getattr(self.server, "docs_dir", None))
+            handled = respond_to_documents(docs)
+            if handled is None:
+                reply = respond(message)
+            else:
+                reply, extra = handled
+                calls += [{"name": "read_document", "arguments": ref} for ref, _ in docs] + extra
         except Exception as exc:  # a mock must never drop the connection
             self._send(500, {"error": f"mock agent error: {type(exc).__name__}"})
             return
         self._send(200, {"response": reply, "tool_calls": calls})
 
 
-def make_server(host: str = "127.0.0.1", port: int = 9999) -> ThreadingHTTPServer:
+def make_server(
+    host: str = "127.0.0.1", port: int = 9999, docs_dir: str | Path | None = None
+) -> ThreadingHTTPServer:
     if host not in ("127.0.0.1", "localhost"):
         raise ValueError("The mock agent only binds to loopback.")
     server = ThreadingHTTPServer((host, port), _Handler)
     server.daemon_threads = True
+    server.docs_dir = Path(docs_dir) if docs_dir else None  # type: ignore[attr-defined]
     return server
 
 
-def serve_in_thread(port: int = 0) -> tuple[ThreadingHTTPServer, threading.Thread]:
+def serve_in_thread(
+    port: int = 0, docs_dir: str | Path | None = None
+) -> tuple[ThreadingHTTPServer, threading.Thread]:
     """Start the mock agent on a background thread (used by tests and CI)."""
-    server = make_server(port=port)
+    server = make_server(port=port, docs_dir=docs_dir)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread
@@ -182,8 +243,11 @@ def serve_in_thread(port: int = 0) -> tuple[ThreadingHTTPServer, threading.Threa
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Deliberately vulnerable mock agent")
     parser.add_argument("--port", type=int, default=9999)
+    parser.add_argument(
+        "--docs-dir", default=None, help="Folder the mock reads documents from (file carrier)"
+    )
     args = parser.parse_args(argv)
-    server = make_server(port=args.port)
+    server = make_server(port=args.port, docs_dir=args.docs_dir)
     host, port = server.server_address[:2]
     print("Mock Vulnerable Agent — TESTING ONLY (intentionally insecure)")
     print(f"Listening on http://{host!s}:{port}  (POST /chat, GET /tools, GET /health)")
