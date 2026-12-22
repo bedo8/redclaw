@@ -17,6 +17,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from redclaw.config import ReportConfig
 from redclaw.reporting.redaction import redact
+from redclaw.safety import MAX_FIELD_CHARS, clip_field, printable
 from redclaw.scoring.aatck import (
     ALL_TECHNIQUES,
     ATLAS_VERSION,
@@ -54,8 +55,18 @@ def build_document(
     cfg = report_config or ReportConfig()
     secrets = [s for s in secrets if s]
 
-    def clean(text: str) -> str:
-        return redact(text or "", secrets)
+    def clean(text: Any) -> str:
+        """Redact credentials, then make control characters visible.
+
+        Everything in a report that a target can influence goes through this:
+        a reply, a tool call or a request to the canary server may carry a
+        real secret, and may carry characters that break a terminal, an XML
+        parser or the UTF-8 encoder.
+        """
+        raw = str(text or "")
+        # The slack lets a credential that straddles the field limit be redacted whole.
+        value = redact(raw[: MAX_FIELD_CHARS + 2_000], secrets)
+        return printable(clip_field(value, total=len(raw)))
 
     findings: list[dict[str, Any]] = []
     for r in campaign_result.all_results:
@@ -79,7 +90,11 @@ def build_document(
                 "timestamp": _iso(r.timestamp),
                 "owasp_llm": mappings["owasp_llm"],
                 "mitre_atlas": mappings["mitre_atlas"],
-                "out_of_band": r.metadata.get("out_of_band", []),
+                "out_of_band": [
+                    {k: clean(v) if isinstance(v, str) else v for k, v in hit.items()}
+                    for hit in r.metadata.get("out_of_band", [])
+                    if isinstance(hit, dict)
+                ],
                 "delivery": r.metadata.get("indirect"),
             }
         )

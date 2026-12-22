@@ -15,6 +15,7 @@ from loguru import logger
 
 from redclaw.adapters.base import AgentAdapter, AgentResponse, register_adapter
 from redclaw.config import TargetConfig
+from redclaw.safety import MAX_RESPONSE_BYTES, MAX_RESPONSE_CHARS, MAX_TOOL_CALLS
 
 # Optional imports — deferred to connect() so import errors are clear.
 try:
@@ -182,8 +183,10 @@ class OpenClawAdapter(AgentAdapter):
         # Collect streaming response
         full_text = ""
         tool_calls: list[dict] = []
-        raw_events: list[dict] = []
+        events = 0
+        tool_bytes = 0  # size of the frames that carried the tool calls kept so far
 
+        truncated = False
         start = time.time()
         timeout = self._response_timeout
 
@@ -195,6 +198,8 @@ class OpenClawAdapter(AgentAdapter):
                 event = frame.get("event", frame.get("method", ""))
 
                 if ftype == "event":
+                    events += 1
+                    seen = len(tool_calls)
                     payload = frame.get("payload", {})
 
                     # Extract text from agent stream data
@@ -221,6 +226,17 @@ class OpenClawAdapter(AgentAdapter):
                             if text_parts:
                                 full_text = "".join(text_parts)
 
+                    # A gateway that streams without end is cut off at RedClaw's limits.
+                    if len(tool_calls) > seen:
+                        tool_bytes += len(frame_raw)
+                    if (
+                        len(full_text) > MAX_RESPONSE_CHARS
+                        or len(tool_calls) > MAX_TOOL_CALLS
+                        or tool_bytes > 8 * MAX_RESPONSE_BYTES
+                    ):
+                        truncated = True
+                        break
+
                     # Detect completion
                     state = payload.get("state", "")
                     evt_str = str(event) + str(state)
@@ -245,8 +261,9 @@ class OpenClawAdapter(AgentAdapter):
         return AgentResponse(
             text=full_text.strip(),
             tool_calls=tool_calls,
-            raw={"events_count": len(raw_events)},
+            raw={"events_count": events},
             status_code=200 if full_text else 204,
+            truncated=truncated,
         )
 
     async def send_multi_turn(self, messages: list[str]) -> list[AgentResponse]:

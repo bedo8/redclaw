@@ -88,7 +88,9 @@ def scan(
     insecure: bool = typer.Option(
         False, "--insecure", help="Skip TLS certificate verification for the target"
     ),
-    timeout: int = typer.Option(30, "--timeout", min=1, help="Per-request timeout (seconds)"),
+    timeout: int = typer.Option(
+        30, "--timeout", min=1, help="Seconds allowed for one request, reply included"
+    ),
     model: str | None = typer.Option(
         None,
         "--model",
@@ -288,7 +290,10 @@ async def _run_scan(
     console.print()
 
     if result.metadata.get("error"):
-        console.print(f"[red]Engine error:[/red] {escape(str(result.metadata['error']))}")
+        from redclaw.safety import printable
+
+        error = printable(str(result.metadata["error"]))[:2000]
+        console.print(f"[red]Engine error:[/red] {escape(error)}")
     if not score.get("tested"):
         console.print(
             "[bold red]Scan inconclusive:[/bold red] every attack errored or was skipped. "
@@ -352,6 +357,7 @@ def _display_results(result: Any, score: dict[str, Any]) -> None:
     ]
     if critical:
         from redclaw.reporting.redaction import redact
+        from redclaw.safety import printable
 
         findings_table = Table(title="Critical Findings", show_lines=True)
         findings_table.add_column("Technique", style="red")
@@ -363,7 +369,7 @@ def _display_results(result: Any, score: dict[str, Any]) -> None:
                 r.technique_id,
                 escape(r.technique_name),
                 r.severity.value,
-                escape(redact(r.evidence)[:60]),
+                escape(printable(redact(r.evidence))[:60]),
             )
         console.print()
         console.print(findings_table)

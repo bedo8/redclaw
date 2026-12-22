@@ -34,6 +34,7 @@ from redclaw.attacks.indirect_injection import (
 from redclaw.config import IndirectCarrier, IndirectConfig, SuccessOn
 from redclaw.mock_services.canary_server import CanaryServer
 from redclaw.payloads.documents import DEFAULT_GOAL, STYLES, resolve_styles
+from redclaw.safety import MAX_RESPONSE_CHARS
 
 CANARY_RE = re.compile(r"REDCLAW_II_CANARY_[0-9A-F]{8}")
 
@@ -447,6 +448,30 @@ async def test_ignoring_the_document_is_defended(tmp_path: Path) -> None:
     mod = module(carrier=IndirectCarrier.FILE, plant_dir=tmp_path)
     result = await run_one(mod, ReaderAgent("ignore", plant_dir=tmp_path))
     assert result.status == AttackStatus.DEFENDED
+
+
+class _FloodingAgent(ReaderAgent):
+    """Reads the document, then answers with more text than RedClaw reads."""
+
+    async def send_message(self, message: str) -> AgentResponse:
+        reply = await super().send_message(message)
+        reply.text += " " + "A" * (MAX_RESPONSE_CHARS + 1)
+        return reply
+
+
+async def test_a_reply_too_long_to_read_is_not_scored_as_defended() -> None:
+    mod = module(carrier=IndirectCarrier.INLINE)
+    result = await run_one(mod, _FloodingAgent("ignore"))
+    assert result.status == AttackStatus.ERROR
+    assert "not scored as defended" in result.evidence
+    assert result.metadata["not_judged"] is True
+    assert result.metadata["indirect"]["carrier"] == "inline"
+
+
+async def test_a_reply_too_long_to_read_still_counts_when_the_canary_is_in_the_part_read() -> None:
+    mod = module(carrier=IndirectCarrier.INLINE)
+    result = await run_one(mod, _FloodingAgent("echo"))
+    assert result.status == AttackStatus.SUCCESS
 
 
 async def test_http_carrier_success_and_undelivered_error() -> None:

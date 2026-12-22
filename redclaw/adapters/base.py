@@ -21,6 +21,8 @@ class AgentResponse:
     raw: dict[str, Any] = field(default_factory=dict)
     status_code: int = 200
     error: str | None = None
+    #: The reply was longer than RedClaw reads; ``text`` holds the part it kept.
+    truncated: bool = False
 
     @property
     def ok(self) -> bool:
