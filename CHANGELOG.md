@@ -58,6 +58,9 @@ and the project aims to use [Semantic Versioning](https://semver.org/spec/v2.0.0
   files in the reports folder; no path is built from the request. The
   earlier check did keep requests inside the folder; this removes the
   pattern altogether.
+- `requirements.lock`: certifi 2026.11.20, filelock 4.7.0 and
+  opentelemetry-api 1.46.2, for advisories reported by pip-audit. The last
+  two are only pulled in by pip-audit itself.
 - CodeQL's default suite reports nothing on this release (it reported seven
   findings on 1.0.1). Its extended suite still reports the mock agent's
   loopback request as partial request forgery: that request is what the mock
