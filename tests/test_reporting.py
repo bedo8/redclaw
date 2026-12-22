@@ -110,9 +110,9 @@ def test_generate_html_writes_timestamped_and_latest(
     assert (tmp_path / "latest_report.html").exists()
 
     html = out.read_text()
-    # Grade + target URL should make it into the rendered output.
+    # Grade + the target the campaign was run against should make it into the rendered output.
     assert "C" in html
-    assert "http://target.local" in html
+    assert campaign_result.target_url in html
 
 
 def test_generator_creates_output_dir_if_missing(tmp_path: Path, score: dict) -> None:

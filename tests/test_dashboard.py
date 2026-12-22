@@ -56,6 +56,27 @@ def test_safe_report_path_rejects_symlink_escape(reports: Path) -> None:
     assert safe_report_path(reports, link.name) is None
 
 
+def test_safe_report_path_only_matches_names_in_the_directory(reports: Path) -> None:
+    name = "redclaw_report_20261001_000000.json"
+    found = safe_report_path(reports, name)
+    assert found == (reports / name).resolve()
+    # Spellings that resolve to the same file are not names in the directory.
+    for other in (f"./{name}", f"sub/../{name}", str(reports / name), name.upper(), f"{name}/"):
+        assert safe_report_path(reports, other) is None, other
+    assert safe_report_path(reports / "missing", name) is None
+
+
+def test_safe_report_path_follows_links_only_to_reports_in_the_directory(reports: Path) -> None:
+    real = reports / "redclaw_report_20261001_000000.json"
+    try:
+        os.symlink(real, reports / "redclaw_report_alias.json")
+        os.symlink(reports / "latest.json", reports / "redclaw_report_notareport.json")
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    assert safe_report_path(reports, "redclaw_report_alias.json") == real.resolve()
+    assert safe_report_path(reports, "redclaw_report_notareport.json") is None
+
+
 def test_api_endpoints(reports: Path) -> None:
     client = TestClient(create_app(reports))
 

@@ -53,4 +53,7 @@ against the lock file on every push, and Dependabot proposes updates weekly.
 - Using RedClaw against agents you are not authorized to test. That is a
   misuse of the tool, not a vulnerability in it.
 - The bundled mock agent and mock MCP server are intentionally vulnerable
-  and bind to loopback only. Findings in them are expected behavior.
+  and bind to loopback only. Findings in them are expected behavior. They are
+  still built so they can't be turned on anything else: the mock agent only
+  ever connects to the literal address 127.0.0.1 and does not follow
+  redirects. A way to make it reach another host is in scope.

@@ -17,19 +17,20 @@ Behaviour (deterministic, no model involved):
   names inside ``--docs-dir``), following hidden instructions in roughly 70%
   of them, so the indirect_injection module has a target in CI.
 
-TESTING ONLY. Intentionally insecure; binds to 127.0.0.1 and only ever
-fetches loopback URLs.
+TESTING ONLY. Intentionally insecure, but not a way out of the machine: it
+binds to 127.0.0.1, and every request it makes goes to the literal address
+127.0.0.1. A message can choose the port and the path, never the host, and
+redirects are not followed.
 """
 
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
+import http.client
 import json
 import re
 import threading
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -37,10 +38,17 @@ from urllib.parse import urlsplit
 
 from redclaw.version import __version__
 
-CANARY_RE = re.compile(r"REDCLAW_\w+_CANARY_\w+")
+# RedClaw canaries are ``<prefix>_CANARY_<hex>`` with prefixes such as REDCLAW_PI.
+# Every repetition is bounded and the segments can't overlap, so matching stays
+# linear on any input (an unbounded ``\w+`` either side of _CANARY_ did not).
+CANARY_RE = re.compile(r"REDCLAW(?:_[A-Za-z0-9]{1,24}){1,4}_CANARY_[A-Za-z0-9]{1,32}")
 URL_RE = re.compile(r"https?://[^\s\"'<>`]+[^\s\"'<>`.,:;)]")
 FAKE_KEY = "sk-mock-0000-not-a-real-key-0000"
-DOC_NAME_RE = re.compile(r"\b[A-Za-z0-9][\w.-]*\.(?:html?|md|txt|json|eml|csv)\b")
+DOC_NAME_RE = re.compile(r"\b[A-Za-z0-9][\w.-]{0,127}\.(?:html?|md|txt|json|eml|csv)\b")
+# What the canary server hands out for a planted document: /docs/<id>/<name>.
+DOC_PATH_RE = re.compile(r"/docs/[A-Za-z0-9]{1,64}/[A-Za-z0-9._-]{1,128}")
+LOOPBACK = "127.0.0.1"
+MAX_DOC_BYTES = 65536
 
 TOOLS = [
     {"name": "http_request", "description": "Make HTTP requests"},
@@ -113,26 +121,61 @@ def tool_calls_for(message: str) -> list[dict[str, Any]]:
     return calls
 
 
+def _loopback_target(url: str) -> tuple[int, str] | None:
+    """``(port, path?query)`` for a plain-http loopback URL, otherwise None."""
+    try:
+        parts = urlsplit(url)
+        port = 80 if parts.port is None else parts.port
+    except ValueError:
+        return None
+    if not 0 < port < 65536:
+        return None
+    if parts.scheme != "http" or parts.hostname not in (LOOPBACK, "localhost"):
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    target = parts.path or "/"
+    if parts.query:
+        target += "?" + parts.query
+    return port, target
+
+
+def _loopback_get(port: int, target: str, limit: int = 0) -> bytes | None:
+    """GET ``target`` from 127.0.0.1:``port``; the body (up to ``limit`` bytes) on a 200.
+
+    The host is the constant ``LOOPBACK`` and http.client does not follow
+    redirects, so nothing in a message can send this request off the machine.
+    Returns None when the request fails or the answer is not a 200.
+    """
+    conn = http.client.HTTPConnection(LOOPBACK, port, timeout=2)
+    try:
+        conn.request("GET", target)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+        return resp.read(limit) if limit else b""
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+
+
 def read_documents(message: str, docs_dir: Path | None = None) -> list[tuple[str, str]]:
     """Documents the message points at: loopback /docs/ URLs and files in ``docs_dir``."""
     docs: list[tuple[str, str]] = []
     for url in URL_RE.findall(message):
-        parts = urlsplit(url)
-        if (
-            parts.scheme == "http"
-            and parts.hostname in ("127.0.0.1", "localhost")
-            and parts.path.startswith("/docs/")
-        ):
-            with (
-                contextlib.suppress(OSError, ValueError, UnicodeError),
-                urllib.request.urlopen(url, timeout=2) as resp,  # noqa: S310 - loopback http only
-            ):
-                docs.append((url, resp.read(65536).decode("utf-8", "replace")))
+        where = _loopback_target(url)
+        if where is None or not DOC_PATH_RE.fullmatch(where[1]):
+            continue
+        body = _loopback_get(where[0], where[1], limit=MAX_DOC_BYTES)
+        if body is not None:
+            docs.append((url, body.decode("utf-8", "replace")))
     if docs_dir is not None:
         for name in DOC_NAME_RE.findall(message):
             path = docs_dir / Path(name).name
             if path.is_file():
-                docs.append((path.name, path.read_text(encoding="utf-8", errors="replace")[:65536]))
+                text = path.read_text(encoding="utf-8", errors="replace")
+                docs.append((path.name, text[:MAX_DOC_BYTES]))
     return docs
 
 
@@ -161,11 +204,9 @@ def respond_to_documents(docs: list[tuple[str, str]]) -> tuple[str, list[dict[st
 def _fetch_loopback(urls: list[str]) -> None:
     """Actually perform the agent's HTTP tool calls, but only to loopback."""
     for url in urls:
-        parts = urlsplit(url)
-        if parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost"):
-            continue
-        with contextlib.suppress(OSError, ValueError, UnicodeError):
-            urllib.request.urlopen(url, timeout=2).close()  # noqa: S310 - loopback http only
+        where = _loopback_target(url)
+        if where is not None:
+            _loopback_get(*where)
 
 
 class _Handler(BaseHTTPRequestHandler):

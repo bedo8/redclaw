@@ -46,6 +46,23 @@ and the project aims to use [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AttackModule.configure()` accepts `document_server`, the loopback server
   that hosts planted documents.
 
+### Security
+- The mock agent's outbound requests always go to the literal address
+  127.0.0.1. A message can name the port and the path but never the host,
+  credentials in the URL are refused and redirects are not followed. Before,
+  the URL from the message was handed to `urlopen` after a loopback check,
+  and `urlopen` follows redirects.
+- The mock agent's canary and file-name patterns now run in linear time. A
+  crafted message near its 1 MB body limit could keep it busy for minutes.
+- The dashboard finds a report by comparing the requested name with the
+  files in the reports folder; no path is built from the request. The
+  earlier check did keep requests inside the folder; this removes the
+  pattern altogether.
+- CodeQL's default suite reports nothing on this release (it reported seven
+  findings on 1.0.1). Its extended suite still reports the mock agent's
+  loopback request as partial request forgery: that request is what the mock
+  is for, and it cannot leave 127.0.0.1.
+
 ## [1.0.1] — 2026-10-11
 
 ### Added
