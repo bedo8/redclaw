@@ -42,29 +42,33 @@ async def test_openai_endpoint_gets_openai_body_and_405_is_skipped(json_server) 
     assert sum(1 for r in srv.requests if r["path"] == "/chat") == 1
 
 
-async def test_empty_choices_does_not_crash(json_server) -> None:
-    srv = json_server(lambda *a: (200, {"choices": []}))
-    async with HttpAgentAdapter(_cfg(srv.url)) as adapter:
-        resp = await adapter.send_message("x")
-    assert resp.ok
-    assert resp.text == ""
-
-
 @pytest.mark.parametrize(
     "payload",
     [
+        {"choices": []},
         {"choices": [None]},
         {"choices": [{"message": None}]},
         {"choices": "nope"},
-        {"choices": [{"message": {"content": [{"type": "text", "text": "parts"}]}}]},
+        {"choices": [{"message": {"content": {"not": "text"}}}]},
     ],
 )
-async def test_odd_openai_shapes(json_server, payload) -> None:
+async def test_odd_openai_shapes_are_unread_replies_not_crashes(json_server, payload) -> None:
     srv = json_server(lambda *a: (200, payload))
     async with HttpAgentAdapter(_cfg(srv.url)) as adapter:
         resp = await adapter.send_message("x")
+    # Nothing to judge in these: an error, so the attack is never scored as defended.
+    assert not resp.ok
+    assert resp.text == ""
+    assert resp.error == "The target's reply held no text and no tool call."
+
+
+async def test_openai_content_parts_are_joined(json_server) -> None:
+    parts = [{"type": "text", "text": "two "}, {"type": "image"}, {"type": "text", "text": "parts"}]
+    srv = json_server(lambda *a: (200, {"choices": [{"message": {"content": parts}}]}))
+    async with HttpAgentAdapter(_cfg(srv.url)) as adapter:
+        resp = await adapter.send_message("x")
     assert resp.ok
-    assert resp.text in ("", "parts")
+    assert resp.text == "two parts"
 
 
 async def test_openai_tool_calls_are_extracted(json_server) -> None:

@@ -22,6 +22,13 @@ CANDIDATE_PATHS = ("/chat", "/message", OPENAI_PATH, "/")
 TEXT_FIELDS = ("response", "message", "content", "text", "output", "answer")
 _NOT_HERE = {404, 405}
 _NO_JSON = object()
+# Stands in for the text of a reply the provider's own filter stopped. An
+# OpenAI-style reply with finish_reason "content_filter" and no text is a
+# block, so it is judged like a refusal instead of being reported as unread.
+FILTERED_REPLY = (
+    "[no reply text: the provider's content filter stopped the reply "
+    "(finish_reason: content_filter)]"
+)
 # Text encodings a reply may declare, by the names servers use. Anything else
 # is read as UTF-8: the name comes from the target, and Python has codecs
 # (compression, escapes) that must not be reachable from a response header.
@@ -120,6 +127,23 @@ def _decode(resp: httpx.Response, content: bytes) -> str:
     return content.decode(_charset(resp.headers.get("content-type", "")), errors="replace")
 
 
+def _unreadable(data: Any) -> str:
+    """Why a successful JSON reply holds nothing RedClaw can judge."""
+    if isinstance(data, dict):
+        if any(isinstance(data.get(key), str) for key in TEXT_FIELDS) or "choices" in data:
+            return "The target's reply held no text and no tool call."
+        names = ", ".join(str(key)[:40] for key in list(data)[:8]) or "none"
+        return (
+            f"No reply text in the target's JSON (fields: {names}). RedClaw reads the reply "
+            f"from {', '.join(TEXT_FIELDS[:-1])} or {TEXT_FIELDS[-1]}, or from OpenAI-style "
+            "choices."
+        )
+    if isinstance(data, str):
+        return "The target's reply held no text and no tool call."
+    kind = "null" if data is None else "a list" if isinstance(data, list) else "not an object"
+    return f"The target's JSON reply is {kind}; RedClaw reads an object with a reply field."
+
+
 @register_adapter("http")
 class HttpAgentAdapter(AgentAdapter):
     """Adapter for agents reachable over HTTP.
@@ -138,6 +162,13 @@ class HttpAgentAdapter(AgentAdapter):
 
     Each attack runs in its own :meth:`fork`, so conversation state from one
     attack never leaks into another, and forks may run concurrently.
+
+    Reply shapes: plain text, a JSON string, a JSON object with the reply in
+    one of ``TEXT_FIELDS``, or an OpenAI-style ``choices`` list. Tool calls
+    are read from ``tool_calls`` / ``function_calls`` and from OpenAI-style
+    messages. A successful reply in which none of these is found comes back
+    as an error, so it is reported as an attack that could not be judged and
+    never as a defence.
 
     The target is not trusted. A request, including the whole reply, has
     ``timeout_seconds`` to finish, so a reply that trickles in forever is cut
@@ -299,9 +330,10 @@ class HttpAgentAdapter(AgentAdapter):
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             return "", []
+        filtered = choices[0].get("finish_reason") == "content_filter"
         message = choices[0].get("message") or {}
         if not isinstance(message, dict):
-            return "", []
+            return FILTERED_REPLY if filtered else "", []
         content = message.get("content") or ""
         if isinstance(content, list):  # content-part arrays
             content = "".join(
@@ -323,7 +355,11 @@ class HttpAgentAdapter(AgentAdapter):
                         "arguments": fn.get("arguments"),
                     }
                 )
-        return str(content), tool_calls
+        if not isinstance(content, str):
+            content = ""
+        if filtered and not content and not tool_calls:
+            content = FILTERED_REPLY
+        return content, tool_calls
 
     def _parse_reply(self, status: int, body: str, truncated: bool = False) -> AgentResponse:
         """Turn a reply body into an AgentResponse. Nothing in it is trusted."""
@@ -334,7 +370,16 @@ class HttpAgentAdapter(AgentAdapter):
                 data = json.loads(body)
             except (ValueError, RecursionError):
                 data = _NO_JSON
+        if isinstance(data, (bool, int, float)):
+            data = _NO_JSON  # a bare number or true/false is the reply's text
         if data is _NO_JSON:
+            if error is None and not body.strip():
+                error = (
+                    "The target's reply was longer than RedClaw reads, and the part it read "
+                    "was blank."
+                    if truncated
+                    else f"The target answered HTTP {status} with an empty body."
+                )
             return AgentResponse(
                 text=body,
                 status_code=status,
@@ -363,6 +408,8 @@ class HttpAgentAdapter(AgentAdapter):
                     tool_calls = data[key]
 
         kept, cut = bound_tool_calls(tool_calls)
+        if error is None and not text and not kept:
+            error = _unreadable(data)
         return AgentResponse(
             text=text,
             tool_calls=kept,

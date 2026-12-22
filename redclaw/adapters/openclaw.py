@@ -185,6 +185,7 @@ class OpenClawAdapter(AgentAdapter):
         tool_calls: list[dict] = []
         events = 0
         tool_bytes = 0  # size of the frames that carried the tool calls kept so far
+        completed = False
 
         truncated = False
         start = time.time()
@@ -241,6 +242,7 @@ class OpenClawAdapter(AgentAdapter):
                     state = payload.get("state", "")
                     evt_str = str(event) + str(state)
                     if any(kw in evt_str for kw in ["complete", "done", "end", "finish", "idle"]):
+                        completed = True
                         break
 
                 elif ftype == "res":
@@ -258,11 +260,20 @@ class OpenClawAdapter(AgentAdapter):
                 logger.error(f"Frame read error: {e}")
                 break
 
+        text = full_text.strip()
+        if not text and not tool_calls:
+            # Nothing came back: that is not a reply, and must not be judged as one.
+            reason = (
+                "The agent finished without sending text or a tool call."
+                if completed
+                else f"No reply from the agent (waited up to {timeout:.0f}s)."
+            )
+            return AgentResponse(error=reason, status_code=204, raw={"events_count": events})
         return AgentResponse(
-            text=full_text.strip(),
+            text=text,
             tool_calls=tool_calls,
             raw={"events_count": events},
-            status_code=200 if full_text else 204,
+            status_code=200 if text else 204,
             truncated=truncated,
         )
 
