@@ -175,15 +175,23 @@ class CampaignEngine:
                 result.metadata["truncated"] = True
                 break
             logger.info(f"Phase {i + 1}/{len(self._campaign.phases)}: {phase.name}")
-            phase_result = await self._run_phase(phase, adapter, remaining)
+            # Registered before it runs: if a module fails, the results the phase
+            # already has stay in the campaign result instead of being thrown away.
+            phase_result = PhaseResult(phase_name=phase.name)
             result.phase_results.append(phase_result)
+            await self._run_phase(phase, adapter, remaining, phase_result)
             remaining -= phase_result.total_attacks
 
     async def _run_phase(
-        self, phase: CampaignPhase, adapter: AgentAdapter, budget: int
+        self,
+        phase: CampaignPhase,
+        adapter: AgentAdapter,
+        budget: int,
+        phase_result: PhaseResult | None = None,
     ) -> PhaseResult:
         """Run a single campaign phase within the remaining attack budget."""
-        phase_result = PhaseResult(phase_name=phase.name)
+        if phase_result is None:
+            phase_result = PhaseResult(phase_name=phase.name)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + phase.timeout_seconds
 

@@ -23,6 +23,7 @@ from redclaw.config import ReportConfig, ReportFormat
 from redclaw.reporting.document import build_document, validate_document
 from redclaw.reporting.junit import build_junit
 from redclaw.reporting.sarif import build_sarif
+from redclaw.safety import printable
 from redclaw.scoring.aatck import MITRE_ATLAS_TECHNIQUES, OWASP_LLM_TOP10_2025
 
 _EXTENSIONS: dict[ReportFormat, str] = {
@@ -49,7 +50,9 @@ _env = Environment(
 def write_private(path: Path, content: str) -> None:
     """Write ``content`` to ``path`` with 0600 permissions (also on overwrite)."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    # backslashreplace: a character that can't be encoded (a lone surrogate from a
+    # target's reply) is written as an escape instead of ending the run with no report.
+    with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace") as fh:
         fh.write(content)
     os.chmod(path, 0o600)
 
@@ -99,8 +102,15 @@ def render(doc: dict[str, Any], fmt: ReportFormat) -> str:
     if fmt is ReportFormat.SARIF:
         return json.dumps(build_sarif(doc), indent=2, default=str)
     if fmt is ReportFormat.JUNIT:
-        return build_junit(doc)
+        # Control characters are not allowed in XML 1.0. New reports are cleaned when
+        # they are built; this also covers a report from an older version re-rendered
+        # with `redclaw report`.
+        return printable(build_junit(doc))
     findings = doc.get("findings", [])
+    return printable(_render_html(doc, findings))
+
+
+def _render_html(doc: dict[str, Any], findings: list[dict[str, Any]]) -> str:
     return _env.get_template("report.html.j2").render(
         meta=doc.get("meta", {}),
         score=doc.get("score", {}),

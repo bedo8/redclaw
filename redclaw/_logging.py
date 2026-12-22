@@ -10,13 +10,29 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from loguru import logger
+
+from redclaw.safety import printable
+
+if TYPE_CHECKING:
+    from loguru import Record
+
+
+def _clean(record: Record) -> None:
+    """Show control characters in a log line as escapes.
+
+    Log messages quote what a target sent (an error text, a server name), and
+    they go straight to the terminal.
+    """
+    record["message"] = printable(record["message"])
 
 
 def configure_logging(level: str = "WARNING", log_file: Path | None = None) -> None:
     """Route RedClaw logs to stderr (and optionally a file) at ``level``."""
     logger.remove()
+    logger.configure(patcher=_clean)
     logger.enable("redclaw")
     logger.add(sys.stderr, level=level.upper(), format="<level>{level: <8}</level> {message}")
     if log_file is not None:

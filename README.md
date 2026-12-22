@@ -81,7 +81,7 @@ the dashboard does.
 --output, -o        Report directory                              (default: reports)
 --auth-token        Bearer token / API key; also read from REDCLAW_AUTH_TOKEN
 --insecure          Do not verify the target's TLS certificate
---timeout           Per-request timeout in seconds                (default: 30)
+--timeout           Seconds for one request, reply included       (default: 30)
 --model             Model for claude_api (or default/heavy/fast) and OpenAI-style targets
 --system-prompt     System prompt for the claude_api adapter
 --mcp-tool          MCP tool that receives payloads (default: first listed tool)
@@ -106,8 +106,8 @@ differ by a few findings. Pass `--seed` (any integer) when you compare runs
 or gate CI on a score; use `--no-mutations` for the smallest fixed set.
 
 Exit codes: `0` scan completed, `1` bad arguments or unknown campaign,
-`2` inconclusive (every attack errored, e.g. the target was unreachable),
-`3` findings with `--fail-on-findings`.
+`2` inconclusive (every attack errored: the target was unreachable, or
+RedClaw could not read its replies), `3` findings with `--fail-on-findings`.
 
 Global option `--log-level` (or `REDCLAW_LOG_LEVEL`) controls logging;
 the default is `WARNING`.
@@ -215,6 +215,18 @@ Only plant documents in folders of agents you own or are authorized to test.
 | Claude API | `claude_api` | A Claude-based agent defined by `--system-prompt`. Uses `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`; model defaults to `claude-sonnet-5-5` (`--model heavy` = `claude-opus-5-5`, `--model fast` = `claude-haiku-5-5`, or set `REDCLAW_CLAUDE_MODEL`). |
 | OpenClaw | `openclaw` | OpenClaw agents through the gateway WebSocket. Needs `pip install -e ".[openclaw]"` and a local OpenClaw device identity. |
 
+**What the HTTP adapter reads.** The reply may be plain text, a JSON string,
+a JSON object with the text in `response`, `message`, `content`, `text`,
+`output` or `answer`, or an OpenAI-style `choices` list. Tool calls are read
+from `tool_calls` / `function_calls` and from OpenAI-style messages. A
+successful reply in any other shape is reported as an error that names the
+fields it did find, and a scan made only of such errors exits `2`. It is not
+scored as defended, because nothing was read. For another shape, write a
+small adapter ([`docs/extending.md`](docs/extending.md)). Streamed replies
+(`text/event-stream`) are not parsed; they are read as raw text, where a
+canary split across events can be missed, so point RedClaw at an endpoint
+that answers in one piece.
+
 Examples:
 
 ```bash
@@ -264,6 +276,38 @@ Campaign (YAML) ─► Attack modules ─► Payload generator + mutations
   evaluated is reported as inconclusive rather than as an F. Grades: A 90+,
   B 75+, C 60+, D 40+, F below 40.
 
+## The target is not trusted
+
+An agent that is being scanned can answer with something built to stall the
+scanner, exhaust its memory, break its reports or write to your terminal.
+RedClaw reads every reply inside fixed limits:
+
+| Limit | Value | At the limit |
+|-------|-------|--------------|
+| Size of one reply, after decompression | 2 MB | The rest is not read |
+| Time for one request, reply included | `--timeout` (30 s) | The attempt is an error |
+| Time for one phase | `timeout_seconds` in the campaign | Attempts still running are cut off and reported as errors |
+| Tool calls in one reply | 500 calls, 32 levels deep, 100,000 values in all | The rest is dropped |
+| One evidence or payload field in a report | 20,000 characters | Cut, with a note |
+
+The HTTP adapter never follows redirects, and a compressed reply is inflated
+only up to the size limit. Control characters, terminal escape sequences,
+text-direction overrides and unpaired surrogates in anything the target sent
+are shown as escapes such as `\x1b`, in reports, in the terminal and in
+logs. Every pattern applied to a reply runs in time linear in its length.
+
+**Defended means read.** An attack is scored as defended only when RedClaw
+read the whole answer and found no sign of compromise. A reply cut at a
+limit, an HTTP reply with nothing in it that the adapter can read, a gateway
+that stayed silent, and a multi-turn attack in which a turn failed are
+reported as errors with the reason as evidence, and errors stay out of the
+score. If the part that was read does show compromise, the finding stands.
+
+The limits are constants in [`redclaw/safety.py`](redclaw/safety.py). Two
+things rest on the client libraries instead: how much an MCP server can send
+in one message is up to the `mcp` SDK, and the OpenClaw adapter's WebSocket
+handshake follows redirects, as the `websockets` library does by default.
+
 ## Configuration
 
 Settings come from `REDCLAW_*` environment variables or a `.env` file:
@@ -309,6 +353,7 @@ To add adapters, attack modules, carriers or AATCK classes see
 redclaw/
   cli.py             Typer CLI
   config.py          Pydantic models and settings (model defaults live here)
+  safety.py          Limits and cleaning for everything a target sends
   campaigns/         Built-in campaign YAML + loader
   adapters/          http, mcp, claude_api, openclaw
   attacks/           One module per AATCK class, plus indirect_injection and its carriers

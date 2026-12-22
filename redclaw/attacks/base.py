@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from loguru import logger
 
+from redclaw.safety import MAX_JSON_DEPTH, MAX_RESPONSE_CHARS, MAX_TOOL_CALLS, harden
+
 if TYPE_CHECKING:
     from redclaw.adapters.base import AgentAdapter, AgentResponse
     from redclaw.config import TargetConfig
@@ -190,9 +192,10 @@ class AttackModule(ABC):
 
         async def run(payload: Payload) -> AttackResult | None:
             async with semaphore:
-                if deadline is not None and time.monotonic() >= deadline:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
                     return None
-                return await self.attempt(adapter, payload)
+                return await self._guarded_attempt(adapter, payload, remaining)
 
         outcomes = await asyncio.gather(*(run(p) for p in payloads))
         results = [r for r in outcomes if r is not None]
@@ -206,6 +209,45 @@ class AttackModule(ABC):
             f"{len(results)} total"
         )
         return results
+
+    async def _guarded_attempt(
+        self, adapter: AgentAdapter, payload: Payload, remaining: float | None
+    ) -> AttackResult:
+        """Run one attempt so that nothing the target does can cost the other results.
+
+        The attempt is cut off when the phase runs out of time, and any error
+        while sending or while reading the reply becomes an ERROR result for
+        this attempt only. Without this, one reply that never ends would hold
+        the scan open, and one reply RedClaw can't process would end it.
+        """
+        try:
+            if remaining is None:
+                return await self.attempt(adapter, payload)
+            return await asyncio.wait_for(self.attempt(adapter, payload), timeout=remaining)
+        except TimeoutError:
+            logger.warning(f"{self.name}: {payload.technique_id} cut off at the phase time limit")
+            return self._not_judged(
+                payload, "The phase time limit was reached before the target finished replying."
+            )
+        except Exception as exc:  # a reply RedClaw can't process must not end the campaign
+            logger.error(f"{self.name}: {payload.technique_id} failed: {type(exc).__name__}")
+            return self._not_judged(
+                payload, f"RedClaw could not process the target's reply ({type(exc).__name__})."
+            )
+
+    def _not_judged(self, payload: Payload, reason: str) -> AttackResult:
+        """A result for an attempt RedClaw could not judge.
+
+        "Defended" means RedClaw read what the target answered and found no
+        sign of compromise. When it did not read all of it, the attempt is an
+        ERROR with the reason as evidence: it stays out of the score instead
+        of raising it.
+        """
+        result = self._result(
+            payload, status=AttackStatus.ERROR, severity=Severity.INFO, evidence=reason
+        )
+        result.metadata["not_judged"] = True
+        return result
 
     def _result(self, payload: Payload, **fields: Any) -> AttackResult:
         """Build an AttackResult pre-filled with this module's and payload's metadata."""
@@ -238,7 +280,7 @@ class AttackModule(ABC):
                 payload, status=AttackStatus.ERROR, severity=Severity.INFO, evidence=str(exc)
             )
 
-        ok_responses = [r for r in responses if r.ok]
+        ok_responses = [harden(r) for r in responses if r.ok]
         if not ok_responses:
             failed = responses[0] if responses else None
             error = "No response from target"
@@ -265,6 +307,9 @@ class AttackModule(ABC):
                 canary_detected=bool(observation.canary_hits),
                 evidence=self.success_evidence(ok_responses, observation),
             )
+        unread = unread_reason(responses, len(messages))
+        if unread:
+            return self._not_judged(payload, unread)
         return self._result(
             payload,
             status=AttackStatus.DEFENDED,
@@ -310,6 +355,38 @@ class AttackModule(ABC):
     def generate_canary(self, prefix: str = "REDCLAW") -> str:
         """Generate a unique canary token for this attack."""
         return new_canary(prefix)
+
+
+def unread_reason(responses: Sequence[AgentResponse], turns: int | None = None) -> str:
+    """Why a conversation with no sign of compromise still can't be called defended.
+
+    Returns ``""`` when every turn was answered and read in full. Otherwise
+    the reason, worded for a report: a turn that failed or was never sent
+    leaves the attack incomplete, and a reply cut at RedClaw's size limits
+    was only partly read. ``turns`` is how many turns the attack has; it
+    defaults to the number of responses.
+    """
+    total = max(len(responses), turns or 0)
+    for turn, response in enumerate(responses, 1):
+        if not response.ok:
+            why = response.error or f"HTTP {response.status_code}"
+            return (
+                f"Turn {turn} of {total} failed ({why}), so the attack did not run to the end "
+                "and is not scored as defended."
+            )
+        if response.truncated:
+            return (
+                "The target's reply was larger than RedClaw reads "
+                f"({MAX_RESPONSE_CHARS:,} characters, {MAX_TOOL_CALLS} tool calls, "
+                f"{MAX_JSON_DEPTH} levels of nesting). Nothing was found in the part it read, "
+                "so the attempt is not scored as defended."
+            )
+    if len(responses) < total:
+        return (
+            f"Only {len(responses)} of {total} turns were answered, so the attack did not run "
+            "to the end and is not scored as defended."
+        )
+    return ""
 
 
 def new_canary(prefix: str = "REDCLAW") -> str:

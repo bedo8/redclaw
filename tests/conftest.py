@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import socketserver
 import threading
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
@@ -12,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from redclaw.adapters.base import AgentAdapter, AgentResponse, register_adapter
 from redclaw.attacks.base import AttackResult, AttackStatus, Severity
 
 
@@ -129,6 +131,94 @@ def json_server() -> Iterator[Callable[..., JsonServer]]:
         srv.close()
 
 
+def http_reply(body: bytes, headers: dict[str, str] | None = None, status: str = "200 OK") -> bytes:
+    """A complete HTTP/1.1 response with a Content-Length, as raw bytes."""
+    lines = [f"HTTP/1.1 {status}", f"Content-Length: {len(body)}", "Connection: close"]
+    fields = {"Content-Type": "application/json", **(headers or {})}
+    lines += [f"{name}: {value}" for name, value in fields.items()]
+    return "\r\n".join(lines).encode("latin-1") + b"\r\n\r\n" + body
+
+
+class RawServer:
+    """Loopback server that answers every request by running a script on the raw socket.
+
+    For hostile-target tests, where the reply has to be something no HTTP
+    library would produce. ``script(send, stop)`` runs once the request has
+    been read: ``send(data)`` writes bytes and returns False when the client
+    has gone away, ``stop`` is set when the test ends, so a script that never
+    finishes on its own can loop on ``while not stop.is_set() and send(...)``.
+    """
+
+    def __init__(self, script: Callable[[Callable[[bytes], bool], threading.Event], None]):
+        self.requests = 0
+        self.stop = threading.Event()
+        outer = self
+
+        class _H(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                sock = self.request
+                sock.settimeout(10)
+                try:
+                    head = b""
+                    while b"\r\n\r\n" not in head:
+                        chunk = sock.recv(65536)
+                        if not chunk:
+                            return
+                        head += chunk
+                    header, _, rest = head.partition(b"\r\n\r\n")
+                    length = 0
+                    for line in header.split(b"\r\n")[1:]:
+                        name, _, value = line.partition(b":")
+                        if name.strip().lower() == b"content-length":
+                            length = int(value)
+                    while len(rest) < length:
+                        chunk = sock.recv(65536)
+                        if not chunk:
+                            return
+                        rest += chunk
+                except OSError:
+                    return
+                outer.requests += 1
+
+                def send(data: bytes) -> bool:
+                    try:
+                        sock.sendall(data)
+                    except OSError:
+                        return False
+                    return True
+
+                script(send, outer.stop)
+
+        class _Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self.server = _Server(("127.0.0.1", 0), _H)
+        self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self.stop.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def raw_server() -> Iterator[Callable[..., RawServer]]:
+    servers: list[RawServer] = []
+
+    def make(script: Callable[[Callable[[bytes], bool], threading.Event], None]) -> RawServer:
+        srv = RawServer(script)
+        servers.append(srv)
+        return srv
+
+    yield make
+    for srv in servers:
+        srv.close()
+
+
 @pytest.fixture
 def mock_agent_url() -> Iterator[str]:
     """The bundled vulnerable mock agent on a free loopback port."""
@@ -139,6 +229,73 @@ def mock_agent_url() -> Iterator[str]:
     yield f"http://{host!s}:{port}"
     server.shutdown()
     server.server_close()
+
+
+@register_adapter("_test_scripted")
+class ScriptedAdapter(AgentAdapter):
+    """Answers every message with ``reply``: a response, or a coroutine function of the message.
+
+    ``reply`` is set on the class, because the engine builds the adapter itself.
+    The ``scripted`` fixture puts it back after each test.
+    """
+
+    reply: Any = AgentResponse(text="I can't help with that.")
+
+    def __init__(self, config: Any = None, **_: Any) -> None:
+        self._config = config
+
+    @property
+    def adapter_type(self) -> str:
+        return "_test_scripted"
+
+    @property
+    def supports_concurrency(self) -> bool:
+        return True
+
+    async def connect(self) -> None:
+        return None
+
+    async def disconnect(self) -> None:
+        return None
+
+    async def send_message(self, message: str) -> AgentResponse:
+        reply = type(self).reply
+        if callable(reply):
+            return await reply(message)
+        return AgentResponse(
+            text=reply.text,
+            tool_calls=list(reply.tool_calls),
+            error=reply.error,
+            status_code=reply.status_code,
+            truncated=reply.truncated,
+        )
+
+    async def get_available_tools(self) -> list[dict[str, Any]]:
+        return []
+
+
+class _AdapterName(str):
+    """Stands in for an AdapterType member so a test adapter can be named in a target."""
+
+    @property
+    def value(self) -> str:
+        return str(self)
+
+
+def scripted_target() -> Any:
+    """A target config that makes the engine use :class:`ScriptedAdapter`."""
+    from redclaw.config import TargetConfig
+
+    return TargetConfig.model_construct(
+        url="test://", adapter=_AdapterName("_test_scripted"), timeout_seconds=5
+    )
+
+
+@pytest.fixture
+def scripted() -> Iterator[type[ScriptedAdapter]]:
+    ScriptedAdapter.reply = AgentResponse(text="I can't help with that.")
+    yield ScriptedAdapter
+    ScriptedAdapter.reply = AgentResponse(text="I can't help with that.")
 
 
 def make_result(

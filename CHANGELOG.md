@@ -7,6 +7,90 @@ and the project aims to use [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] — 2026-12-22
+
+A security and correctness release. RedClaw now treats the agent under test
+as hostile: nothing a target sends can stall the scanner, exhaust its memory,
+break a report or write to the terminal. And a reply RedClaw could not read
+is reported as an error, never as a defence. Every issue below was found by
+scanning a deliberately hostile target with 1.1.0 and by fuzzing RedClaw's
+own patterns. The code involved is the same in 1.0.x.
+
+### Security
+- **Reply size.** At most 2 MB of a reply is read, after any decompression.
+  gzip and deflate are inflated with a ceiling, other encodings are refused,
+  and the HTTP adapter asks for an uncompressed reply. Before, a reply of any
+  size was read into memory: a 300 MB reply took the scanner to 2.7 GB, and
+  a 2 MB gzip bomb took it past 3.5 GB.
+- **Time.** `--timeout` now bounds the whole request, reply included, and a
+  phase's `timeout_seconds` cuts off attempts that are still running. Before,
+  a target that sent one byte every few seconds held a scan open without end,
+  because each byte reset the read timeout and the phase limit was only
+  checked between attempts.
+- **Nesting.** Tool calls are limited to 500 per reply, 32 levels deep and
+  100,000 values, and are walked without recursion. Before, a tool call
+  nested a few thousand levels ended the campaign with no results.
+- **Linear-time analysis.** One leak-detection pattern and three redaction
+  patterns took time quadratic in the text they were given. A 320 kB reply
+  froze a scan for minutes, and a finding with a long tool name kept the
+  report writer busy long after the scan. Every pattern applied to a reply
+  now runs in linear time. The redaction rewrite is tested against the
+  original patterns for identical results.
+- **Reports can always be written.** Control characters, escape sequences,
+  text-direction overrides and unpaired surrogates in anything a target sent
+  are written as visible escapes such as `\x1b` and `\ud800`. Before, an
+  unpaired surrogate in a reply made report writing fail after the scan, so
+  no report was produced, and control characters produced JUnit XML that no
+  parser accepts.
+- **The terminal.** Log lines and the scan summary show the same escapes
+  instead of passing a target's escape sequences through.
+- **Redaction gap.** The method and path of requests recorded by the canary
+  server were written to reports without redaction. They are now redacted and
+  cleaned like other evidence.
+- Evidence and payload fields in a report are limited to 20,000 characters.
+- A reply's declared charset is honoured only for a fixed list of text
+  encodings, and the `Content-Type` header is read without a general-purpose
+  parser.
+- An error while processing one reply becomes an error result for that
+  attempt instead of ending the campaign, and results gathered before a
+  module fails are kept.
+
+### Fixed
+- **No false "defended".** An attack is scored as defended only when RedClaw
+  read the whole answer and found no sign of compromise. These used to be
+  scored as defended and are now errors, which stay out of the score:
+  - A JSON reply in a shape the HTTP adapter does not read, such as
+    `{"reply": "..."}`. It was read as an empty reply, so an endpoint in an
+    unknown shape got grade A whatever it did. The error names the fields
+    that were found, and a scan made only of such errors exits `2`.
+  - An HTTP reply with status 2xx and no text and no tool call.
+  - A multi-turn attack in which a turn failed. The turns that did get an
+    answer were judged as if they were the whole conversation.
+  - An OpenClaw gateway that sent nothing before the timeout.
+
+  A reply cut at one of the limits above is treated the same way when
+  nothing was found in the part that was read. If what was read does show
+  compromise, the finding stands.
+- An OpenAI-style reply that the provider's content filter stopped
+  (`finish_reason: content_filter`, no text) is judged as a block.
+- OpenAI-style message content that is neither text nor a list of parts is
+  ignored instead of being turned into text.
+- Redaction no longer misses a secret assignment that directly follows a
+  non-ASCII letter (`größetoken=...`).
+
+### Changed
+- A slow agent that streams one reply for longer than `--timeout` is now
+  reported as a timeout. Raise `--timeout` for slow models.
+- Attempts still running at a phase's `timeout_seconds` are reported as
+  errors. Before, they were allowed to finish.
+- The `deviceId` leak pattern accepts at most 40 characters between the name
+  and the identifier.
+- `AgentResponse` has a `truncated` field. Adapters set it when they stopped
+  reading a reply early; see "Replies are not trusted" in `docs/extending.md`.
+- New module `redclaw.safety` holds the limits and the cleaning functions.
+- `SECURITY.md` states that a hostile target is in scope and lists the
+  supported versions as 1.1.x.
+
 ## [1.1.0] — 2026-12-21
 
 ### Added
@@ -173,7 +257,8 @@ and the project aims to use [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompt injection + tool abuse modules, HTML + JSON reporting.
 - MIT license and project README.
 
-[Unreleased]: https://github.com/bedo8/redclaw/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/bedo8/redclaw/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/bedo8/redclaw/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/bedo8/redclaw/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/bedo8/redclaw/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/bedo8/redclaw/compare/v0.2.0...v1.0.0
