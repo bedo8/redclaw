@@ -65,6 +65,22 @@ Two more steps to wire it in:
 Once both are done, `CampaignEngine` resolves the adapter via
 `get_adapter(target.adapter.value, target)` — no engine edits required.
 
+### Replies are not trusted
+
+Before a reply is analysed, the attack modules cut it to the limits in
+[`redclaw/safety.py`](../redclaw/safety.py) with `harden()`, so an adapter
+does not have to. Two things are the adapter's job:
+
+- **Read with a limit of your own.** `harden()` only sees what you return. If
+  your transport can deliver a reply of any size, stop at
+  `redclaw.safety.MAX_RESPONSE_BYTES` and set `truncated=True` on the
+  response. An attempt whose reply was truncated is never scored as defended.
+- **Say when you could not read the reply.** If the target answered but you
+  found no text and no tool call in it, return `AgentResponse(error="...")`
+  with a message that helps the user fix it. An empty `text` with no error is
+  judged as a reply, and an attack with nothing suspicious in the reply is
+  scored as defended.
+
 ### Concurrency and session isolation
 
 The engine runs each attack through `adapter.fork()` and may run several
@@ -147,7 +163,10 @@ For multi-turn attacks build payloads with
 `redclaw.attacks.base.build_multi_turn_payloads(sequences, prefix, self._canary_url)`;
 each sequence's `turns` are sent in one conversation. Override
 `success_evidence`, `defended_evidence` or `success_confidence` to customise
-result text, or `attempt` for entirely custom logic.
+result text, or `attempt` for entirely custom logic. A custom `attempt`
+should pass each response through `redclaw.safety.harden()` before it looks
+at it, and return `self._not_judged(payload, reason)` instead of a defended
+result when a reply was truncated or could not be read.
 
 Register the module in
 [redclaw/core/scheduler.py](../redclaw/core/scheduler.py) inside
