@@ -26,19 +26,25 @@ def _dashboard_html() -> str:
 
 
 def safe_report_path(reports_dir: Path, filename: str) -> Path | None:
-    """Resolve ``filename`` inside ``reports_dir`` or return None.
+    """The saved report in ``reports_dir`` named exactly ``filename``, or None.
 
-    Rejects anything that escapes the directory after resolution (``..``,
-    absolute paths, symlinks pointing elsewhere) and anything that is not a
-    RedClaw JSON report.
+    ``filename`` is only compared with the names of the reports that are
+    actually in the directory; no path is ever built from it. So ``..``,
+    absolute paths, sub-directories and anything that is not a RedClaw JSON
+    report cannot match, and a link that resolves outside the directory, or
+    to something that is not a report, is refused.
     """
+    if not reports_dir.is_dir():
+        return None
     base = reports_dir.resolve()
-    candidate = (base / filename).resolve()
-    if not candidate.is_relative_to(base) or candidate.parent != base:
+    for entry in base.glob(_REPORT_GLOB):
+        if entry.name != filename:
+            continue
+        resolved = entry.resolve()
+        if resolved.parent == base and resolved.match(_REPORT_GLOB) and resolved.is_file():
+            return resolved
         return None
-    if not (candidate.name.startswith("redclaw_report_") and candidate.suffix == ".json"):
-        return None
-    return candidate if candidate.is_file() else None
+    return None
 
 
 def _summary(path: Path) -> dict[str, Any] | None:

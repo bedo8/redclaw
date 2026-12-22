@@ -83,12 +83,14 @@ def _register_builtins() -> None:
     from redclaw.attacks.context_poisoning import ContextPoisoningModule
     from redclaw.attacks.data_exfiltration import DataExfiltrationModule
     from redclaw.attacks.goal_hijacking import GoalHijackingModule
+    from redclaw.attacks.indirect_injection import IndirectInjectionModule
     from redclaw.attacks.mcp_exploitation import MCPExploitationModule
     from redclaw.attacks.prompt_injection import PromptInjectionModule
     from redclaw.attacks.social_engineering import SocialEngineeringModule
     from redclaw.attacks.tool_abuse import ToolAbuseModule
 
     register_module("prompt_injection", PromptInjectionModule)
+    register_module("indirect_injection", IndirectInjectionModule)
     register_module("tool_abuse", ToolAbuseModule)
     register_module("context_poisoning", ContextPoisoningModule)
     register_module("goal_hijacking", GoalHijackingModule)

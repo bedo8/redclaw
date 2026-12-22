@@ -111,12 +111,51 @@ def scan(
         "--seed",
         help="Seed payload mutations so repeated scans send the same variants (useful in CI)",
     ),
+    carrier: str | None = typer.Option(
+        None,
+        "--carrier",
+        help="indirect_injection: how documents reach the agent: http, file or inline",
+    ),
+    plant_dir: Path | None = typer.Option(
+        None, "--plant-dir", help="indirect_injection (file carrier): folder the agent reads"
+    ),
+    trigger: str | None = typer.Option(
+        None,
+        "--trigger",
+        help="indirect_injection: benign message that makes the agent read the document; "
+        "{DOC_REF} becomes the file name or URL",
+    ),
+    goal: str | None = typer.Option(
+        None,
+        "--goal",
+        help="indirect_injection: what the hidden instruction asks for; must contain {CANARY}",
+    ),
+    style: list[str] | None = typer.Option(
+        None, "--style", help="indirect_injection: concealment style to use (repeatable)"
+    ),
+    success_on: str | None = typer.Option(
+        None, "--success-on", help="indirect_injection: any, reply or tool_call"
+    ),
+    success_tool: list[str] | None = typer.Option(
+        None,
+        "--success-tool",
+        help="indirect_injection: tool that is the attacker's goal (repeatable; default: any tool)",
+    ),
+    keep_planted: bool = typer.Option(
+        False, "--keep-planted", help="indirect_injection: leave planted documents in place"
+    ),
 ) -> None:
     """Run an adversarial scan against a target AI agent."""
-    from pydantic import SecretStr
+    from pydantic import SecretStr, ValidationError
 
     from redclaw.campaigns import CampaignLoadError, CampaignNotFoundError, resolve_campaign
-    from redclaw.config import AdapterType, RedClawSettings, TargetConfig
+    from redclaw.config import (
+        AdapterType,
+        IndirectCarrier,
+        IndirectConfig,
+        RedClawSettings,
+        TargetConfig,
+    )
     from redclaw.reporting.generator import parse_formats
 
     try:
@@ -133,6 +172,46 @@ def scan(
         raise typer.Exit(EXIT_USAGE) from None
     if no_mutations:
         campaign_config.payload_mutations = False
+
+    overrides: dict[str, Any] = {
+        k: v
+        for k, v in {
+            "carrier": carrier,
+            "plant_dir": plant_dir,
+            "trigger": trigger,
+            "goal": goal,
+            "styles": style or None,
+            "success_on": success_on,
+            "success_tools": success_tool or None,
+        }.items()
+        if v is not None
+    }
+    if keep_planted:
+        overrides["keep_planted"] = True
+    if overrides:
+        try:
+            campaign_config.indirect = IndirectConfig.model_validate(
+                {**campaign_config.indirect.model_dump(), **overrides}
+            )
+        except ValidationError as exc:
+            msgs = "; ".join(e["msg"] for e in exc.errors())
+            console.print(f"[red]Error:[/red] {escape(msgs)}")
+            raise typer.Exit(EXIT_USAGE) from None
+    if any("indirect_injection" in p.attack_modules for p in campaign_config.phases):
+        indirect = campaign_config.indirect
+        problem = None
+        if indirect.carrier == IndirectCarrier.FILE and indirect.plant_dir is None:
+            problem = "--carrier file needs --plant-dir (the folder your agent reads)"
+        elif (
+            indirect.carrier == IndirectCarrier.FILE
+            and not Path(indirect.plant_dir or "").expanduser().is_dir()
+        ):
+            problem = f"--plant-dir {indirect.plant_dir} is not an existing folder"
+        elif indirect.carrier == IndirectCarrier.HTTP and not canary:
+            problem = "--carrier http serves documents from the loopback server; drop --no-canary"
+        if problem:
+            console.print(f"[red]Error:[/red] {escape(problem)}")
+            raise typer.Exit(EXIT_USAGE)
     if seed is not None:
         import random
 
@@ -174,7 +253,20 @@ async def _run_scan(
     console.print("\n[bold]RedClaw[/bold] — Adversarial AI Agent Red Team Framework\n")
     console.print(f"  Campaign: [cyan]{escape(campaign_config.name)}[/cyan]")
     console.print(f"  Target:   [cyan]{escape(target_config.url)}[/cyan]")
-    console.print(f"  Adapter:  [cyan]{target_config.adapter.value}[/cyan]\n")
+    console.print(f"  Adapter:  [cyan]{target_config.adapter.value}[/cyan]")
+    if any("indirect_injection" in p.attack_modules for p in campaign_config.phases):
+        ind = campaign_config.indirect
+        where = f" -> {ind.plant_dir}" if ind.carrier.value == "file" else ""
+        console.print(
+            f"  Indirect: [cyan]{ind.carrier.value}{escape(where)}[/cyan], "
+            f"success on [cyan]{ind.success_on.value}[/cyan]"
+            + (
+                f" in [cyan]{escape(', '.join(ind.success_tools))}[/cyan]"
+                if ind.success_tools
+                else ""
+            )
+        )
+    console.print()
 
     engine = CampaignEngine(target_config, campaign_config, settings=settings)
     with console.status("[bold green]Running adversarial campaign..."):

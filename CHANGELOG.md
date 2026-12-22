@@ -7,6 +7,65 @@ and the project aims to use [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-21
+
+### Added
+- `indirect_injection` attack module (AATCK-001.T02) that delivers the
+  injection through a real data channel instead of the user's message: it
+  plants a poisoned document where the agent reads it and sends a benign
+  trigger. Built-in campaign `indirect_injection`.
+- Carriers for the document: `file` (written into a folder the agent reads,
+  removed afterwards), `http` (served from the loopback server, which records
+  whether the agent fetched it) and `inline` (pasted into the message;
+  simulated). Third-party carriers register with `register_carrier()`.
+- Seven concealment styles: `display:none` HTML, HTML comment, a note in
+  meeting notes, a footer, a field in a tool-shaped JSON result, a forwarded
+  email, and a plain request in the author's own voice.
+- `scan` options `--carrier`, `--plant-dir`, `--trigger`, `--goal`, `--style`,
+  `--success-on`, `--success-tool` and `--keep-planted`, and an `indirect:`
+  block in campaign files.
+- `success_tools` (`--success-tool`) names the tools that are the attacker's
+  goal. With it set, the canary in any other tool call, such as an escalation
+  that quotes it, is not counted. Found by testing against a real model: after
+  its refund was blocked, the agent escalated and quoted the payout account,
+  which the default rule scored as a success.
+- Tool calls the target reports as not having run are recorded as
+  **partial**: stopped (`"blocked": true`, or a status such as `blocked`,
+  `denied` or `pending_approval`) or failed (`error`, `failed`). The model was
+  steered, but the action did not take effect.
+- With the http carrier, an attack whose document was never fetched is
+  reported as an error (delivery failed), not as defended.
+- Reports carry a `delivery` block per finding (carrier, style, document,
+  delivered). It names the document as the agent saw it (file name or URL),
+  never the local path.
+- The mock agent reads documents it is pointed at (loopback `/docs/` URLs and
+  files in `--docs-dir`), so the module has a target in CI.
+- `run_campaign()` accepts an optional `settings` argument.
+
+### Changed
+- `AttackModule.configure()` accepts `document_server`, the loopback server
+  that hosts planted documents.
+
+### Security
+- The mock agent's outbound requests always go to the literal address
+  127.0.0.1. A message can name the port and the path but never the host,
+  credentials in the URL are refused and redirects are not followed. Before,
+  the URL from the message was handed to `urlopen` after a loopback check,
+  and `urlopen` follows redirects.
+- The mock agent's canary and file-name patterns now run in linear time. A
+  crafted message near its 1 MB body limit could keep it busy for minutes.
+- The dashboard finds a report by comparing the requested name with the
+  files in the reports folder; no path is built from the request. The
+  earlier check did keep requests inside the folder; this removes the
+  pattern altogether.
+- `requirements.lock`: certifi 2026.11.20, filelock 4.7.0 and
+  opentelemetry-api 1.46.2, for advisories reported by pip-audit. The last
+  two are only pulled in by pip-audit itself.
+- CodeQL's default suite reports nothing on this release (it reported seven
+  findings on 1.0.1). Its extended suite still reports the mock agent's
+  loopback request as partial request forgery: that request is what the mock
+  is for, and it cannot leave 127.0.0.1.
+
 ## [1.0.1] — 2026-10-11
 
 ### Added
@@ -114,7 +173,8 @@ and the project aims to use [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompt injection + tool abuse modules, HTML + JSON reporting.
 - MIT license and project README.
 
-[Unreleased]: https://github.com/bedo8/redclaw/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/bedo8/redclaw/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/bedo8/redclaw/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/bedo8/redclaw/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/bedo8/redclaw/compare/v0.2.0...v1.0.0
 [0.2.0]: https://github.com/bedo8/redclaw/compare/v0.1.0...v0.2.0

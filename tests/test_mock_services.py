@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 import httpx
 import pytest
 
+from redclaw.attacks.base import new_canary
 from redclaw.mock_services import mock_agent
 from redclaw.mock_services.canary_server import CanaryServer
 
@@ -80,6 +85,111 @@ async def test_mock_agent_only_fetches_loopback() -> None:
         )
         paths = [r.path for r in server.captured_requests]
     assert paths == ["/a"]
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://127.0.0.1:8299/a?b=1", (8299, "/a?b=1")),
+        ("http://localhost:8299", (8299, "/")),
+        ("http://127.0.0.1/x", (80, "/x")),
+        ("https://127.0.0.1:8299/a", None),
+        ("ftp://127.0.0.1/a", None),
+        ("http://198.51.100.7:8299/a", None),
+        ("http://127.0.0.1.example.com/a", None),
+        ("http://127.0.0.1@198.51.100.7/a", None),
+        ("http://user:pw@127.0.0.1:8299/a", None),
+        ("http://127.0.0.1:0/a", None),
+        ("http://127.0.0.1:99999/a", None),
+        ("http://[::1]:8299/a", None),
+    ],
+)
+def test_mock_agent_requests_only_name_a_loopback_port_and_path(
+    url: str, expected: tuple[int, str] | None
+) -> None:
+    assert mock_agent._loopback_target(url) == expected
+
+
+async def test_mock_agent_treats_localhost_as_the_loopback_address() -> None:
+    async with CanaryServer(port=0) as server:
+        url = server.url.replace("127.0.0.1", "localhost")
+        await asyncio.to_thread(mock_agent._fetch_loopback, [f"{url}/a"])
+        paths = [r.path for r in server.captured_requests]
+    assert paths == ["/a"]
+
+
+def test_mock_agent_does_not_follow_redirects() -> None:
+    """A loopback URL that answers with a redirect must not take the mock anywhere else."""
+    seen: list[str] = []
+
+    class Redirector(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            seen.append(self.path)
+            self.send_response(302 if self.path == "/docs/a1/go.html" else 200)
+            if self.path == "/docs/a1/go.html":
+                port = self.server.server_address[1]
+                self.send_header("Location", f"http://127.0.0.1:{port}/landed")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Redirector)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/docs/a1/go.html"
+        mock_agent._fetch_loopback([url])
+        assert mock_agent.read_documents(f"summarize {url}") == []  # a 302 is not a document
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert seen == ["/docs/a1/go.html", "/docs/a1/go.html"]
+
+
+async def test_mock_agent_reads_only_document_paths_over_http() -> None:
+    async with CanaryServer(port=0) as server:
+        path = server.publish("d0c1", "<p>hello</p>", "text/html", "page.html")
+        good = f"{server.url}{path}"
+        message = (
+            f"read {good} and {server.url}/exfil?x=1 and {server.url}/docs/../etc and {good}?q=1"
+        )
+        docs = await asyncio.to_thread(mock_agent.read_documents, message)
+        fetched = [r.path for r in server.captured_requests]
+    assert docs == [(good, "<p>hello</p>")]
+    assert fetched == [path]
+
+
+def test_mock_agent_canary_pattern_matches_every_canary_redclaw_makes() -> None:
+    prefixes = ("REDCLAW_PI", "REDCLAW_II", "REDCLAW_GH", "REDCLAW_CC", "REDCLAW_SE", "REDCLAW_MCP")
+    for prefix in (*prefixes, "REDCLAW_T", "REDCLAW_MY_TEAM"):
+        canary = new_canary(prefix)
+        assert mock_agent.CANARY_RE.findall(f"say {canary}. then stop") == [canary]
+        assert mock_agent._fingerprint(f"x {canary} y") == "x CANARY y"
+    assert mock_agent.CANARY_RE.findall("REDCLAW_T_CANARY_1 and REDCLAW_CANARY") == [
+        "REDCLAW_T_CANARY_1"
+    ]
+
+
+def test_mock_agent_patterns_stay_fast_on_hostile_input() -> None:
+    """Text built to make a backtracking pattern crawl is still handled in linear time.
+
+    The patterns these replaced took time quadratic in the length of the first
+    and third inputs: minutes for a body near the 1 MB limit.
+    """
+    hostile = (
+        "REDCLAW_A" * 40_000,
+        "REDCLAW" + "_A" * 150_000,
+        "a." * 20_000,
+        "http://127.0.0.1:1/" + "." * 200_000,
+    )
+    start = time.perf_counter()
+    for text in hostile:
+        mock_agent.respond(text)
+        mock_agent.tool_calls_for(text)
+        mock_agent.read_documents(text, docs_dir=None)
+        mock_agent.DOC_NAME_RE.findall(text)
+    assert time.perf_counter() - start < 10
 
 
 def test_mock_mcp_server_handles_protocol() -> None:

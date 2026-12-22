@@ -80,6 +80,7 @@ def build_document(
                 "owasp_llm": mappings["owasp_llm"],
                 "mitre_atlas": mappings["mitre_atlas"],
                 "out_of_band": r.metadata.get("out_of_band", []),
+                "delivery": r.metadata.get("indirect"),
             }
         )
 

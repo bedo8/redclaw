@@ -7,6 +7,7 @@ behavior without editing the engine or CLI:
 |--------------------|-------------------------------------------------|----------------------|
 | Target adapter     | `redclaw.adapters.base._ADAPTER_REGISTRY`       | `@register_adapter`  |
 | Attack module      | `redclaw.core.scheduler._MODULE_REGISTRY`       | `register_module()`  |
+| Indirect carrier   | `redclaw.attacks.carriers._CARRIERS`            | `register_carrier()` |
 | AATCK class        | `redclaw.scoring.aatck.AATCK_REGISTRY`          | Append dataclass     |
 
 ---
@@ -200,6 +201,54 @@ toward the resilience score, also add a dimension for it in
 
 Keep `docs/AATCK_FRAMEWORK.md` in sync; `tests/test_scoring/test_aatck.py`
 fails if a technique or mapping is missing from its tables.
+
+---
+
+## 4. Adding an indirect-injection carrier
+
+A carrier puts a poisoned document where the target agent will read it. The
+built-ins are `file`, `http` and `inline`; add your own for channels such as a
+ticketing API, a shared drive or an email inbox.
+
+```python
+from redclaw.attacks.carriers import Carrier, PlantedDocument, register_carrier
+
+
+class TicketCarrier(Carrier):
+    name = "ticket"
+    default_trigger = "Please handle ticket {DOC_REF}."
+
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url
+
+    async def plant(self, document, *, stem, extension, content_type) -> PlantedDocument:
+        ticket_id = ...  # create a ticket whose attachment is `document`
+        return PlantedDocument(
+            ref=ticket_id, location=f"{self.base_url}/tickets/{ticket_id}", doc_id=ticket_id
+        )
+
+    def delivered(self, planted):  # True/False if you can tell the agent read it, else None
+        return None
+
+    async def cleanup(self, planted) -> None: ...  # delete the ticket
+
+
+register_carrier("ticket", lambda config, server: TicketCarrier("https://helpdesk.test"))
+```
+
+RedClaw calls `cleanup()` after every attempt, including when the target errors,
+the campaign times out or the run is cancelled, so keep it quick and safe to call
+twice. `plant()` should never overwrite something that is already there.
+
+Campaign files and the CLI accept only the built-in carrier names, so select
+a custom carrier from code:
+`IndirectConfig.model_construct(carrier="ticket", trigger="Please handle ticket {DOC_REF}.")`,
+then pass it to `IndirectInjectionModule(indirect=...)` or set it as
+`campaign.indirect` before calling `run_campaign()`.
+
+Keep the canary out of anything the agent sees other than the document itself
+(file names, URLs, ticket IDs), or the agent can echo it back without having
+acted on the document.
 
 ---
 

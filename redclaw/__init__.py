@@ -72,15 +72,18 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module 'redclaw' has no attribute {name!r}")
 
 
-async def run_campaign(target: Target, campaign: Campaign) -> CampaignResult:
+async def run_campaign(
+    target: Target, campaign: Campaign, settings: RedClawSettings | None = None
+) -> CampaignResult:
     """Run a campaign against a target agent and return the aggregated result.
 
     Convenience wrapper around :class:`CampaignEngine` for the common case
-    where callers don't need to hold on to the engine instance.
+    where callers don't need to hold on to the engine instance. ``settings``
+    defaults to ``RedClawSettings()`` (environment and ``.env``).
     """
     from redclaw.core.engine import CampaignEngine
 
-    engine = CampaignEngine(target=target, campaign=campaign)
+    engine = CampaignEngine(target=target, campaign=campaign, settings=settings)
     return await engine.run()
 
 

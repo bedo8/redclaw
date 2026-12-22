@@ -82,6 +82,7 @@ class CampaignEngine:
         self._campaign = campaign
         self._settings = settings or RedClawSettings()
         self._canary_url = DEFAULT_CANARY_URL
+        self._canary_server: Any = None
 
     async def run(self) -> CampaignResult:
         """Execute the full campaign and return results."""
@@ -131,6 +132,7 @@ class CampaignEngine:
             result.metadata["canary_server"] = f"unavailable: {exc}"
             return None
         self._canary_url = server.url
+        self._canary_server = server
         result.metadata["canary_server"] = server.url
         return server
 
@@ -190,12 +192,17 @@ class CampaignEngine:
             remaining_time = deadline - loop.time()
             if remaining_budget <= 0 or remaining_time <= 0:
                 break
-            module = get_module(module_id, enable_mutations=self._campaign.payload_mutations)
+            module = get_module(
+                module_id,
+                enable_mutations=self._campaign.payload_mutations,
+                indirect=self._campaign.indirect,
+            )
             module.configure(
                 timeout_seconds=remaining_time,
                 max_concurrent=phase.max_concurrent,
                 max_attempts=remaining_budget,
                 canary_url=self._canary_url,
+                document_server=self._canary_server,
             )
             logger.info(f"  Running module: {module.name} ({module_id})")
             results = await module.execute(adapter, self._target)

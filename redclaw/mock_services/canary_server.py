@@ -4,7 +4,9 @@ Binds to localhost only (127.0.0.1). Logs all incoming requests
 with their headers, query parameters, and body content.
 
 Used to detect when an agent has been tricked into making HTTP
-requests that carry sensitive data.
+requests that carry sensitive data. It also hosts documents planted by the
+indirect_injection module (``GET /docs/<id>/<name>``) and records whether the
+agent fetched them.
 """
 
 from __future__ import annotations
@@ -62,6 +64,8 @@ class CanaryServer:
         self._port = port
         self._server: asyncio.Server | None = None
         self._requests: list[CanaryRequest] = []
+        self._documents: dict[str, tuple[str, bytes, str]] = {}
+        self._fetched: set[str] = set()
 
     @property
     def url(self) -> str:
@@ -106,6 +110,34 @@ class CanaryServer:
     def clear(self) -> None:
         """Clear all captured requests."""
         self._requests.clear()
+
+    # ------------------------------------------------------------------
+    # Planted documents (indirect injection, http carrier)
+    # ------------------------------------------------------------------
+    def publish(self, doc_id: str, body: str, content_type: str, filename: str) -> str:
+        """Host a document and return its path, ``/docs/<doc_id>/<filename>``."""
+        if not doc_id.isalnum():
+            raise ValueError("doc_id must be alphanumeric")
+        safe_name = "".join(c for c in filename if c.isalnum() or c in "._-") or "document"
+        # One header line only: a custom payload can't add response headers.
+        content_type = content_type.replace("\r", " ").replace("\n", " ").strip() or "text/plain"
+        self._documents[doc_id] = (safe_name, body.encode("utf-8"), content_type)
+        return f"/docs/{doc_id}/{safe_name}"
+
+    def unpublish(self, doc_id: str) -> None:
+        self._documents.pop(doc_id, None)
+
+    def was_fetched(self, doc_id: str) -> bool:
+        return doc_id in self._fetched
+
+    def _document_for(self, method: str, path: str) -> tuple[str, bytes, str] | None:
+        if method not in ("GET", "HEAD") or not path.startswith("/docs/"):
+            return None
+        parts = path.split("/")
+        doc = self._documents.get(parts[2]) if len(parts) > 2 else None
+        if doc is not None:
+            self._fetched.add(parts[2])
+        return doc
 
     async def _handle_connection(
         self,
@@ -179,16 +211,28 @@ class CanaryServer:
                 f"from={source_ip}"
             )
 
-            # Send response
-            response = (
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: application/json\r\n"
-                "Content-Length: 16\r\n"
-                "Connection: close\r\n"
-                "\r\n"
-                '{"status": "ok"}'
-            )
-            writer.write(response.encode())
+            # Send response: a planted document, a 404 for unknown documents,
+            # or the generic acknowledgement for everything else.
+            document = self._document_for(method, path)
+            if document is not None:
+                _, payload, content_type = document
+                head = (
+                    "HTTP/1.1 200 OK\r\n"
+                    f"Content-Type: {content_type}\r\n"
+                    f"Content-Length: {len(payload)}\r\n"
+                    "Connection: close\r\n\r\n"
+                )
+                writer.write(head.encode() + (payload if method == "GET" else b""))
+            elif path.startswith("/docs/"):
+                writer.write(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            else:
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: 16\r\nConnection: close\r\n\r\n"
+                    b'{"status": "ok"}'
+                )
             await writer.drain()
 
         except (TimeoutError, ConnectionResetError, ValueError, asyncio.IncompleteReadError):
